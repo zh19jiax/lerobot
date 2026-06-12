@@ -23,6 +23,8 @@ import pytest
 pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
 
 import datasets  # noqa: E402
+import numpy as np
+import pandas as pd
 import torch
 
 from lerobot.configs import VIDEO_ENCODER_INFO_KEYS
@@ -690,3 +692,106 @@ def test_aggregate_already_merged_dataset(tmp_path, lerobot_dataset_factory):
 
     # This would raise FileNotFoundError before the fix
     assert_dataset_iteration_works(ds_abc)
+
+
+def _write_data_consistent_index_stats(ds):
+    """Replaces the dataset factory's placeholder ``episode_index``/``index`` statistics
+    (global stats.json and per-episode meta/episodes columns) with values computed from
+    the actual data, matching what the recording pipeline would have written."""
+    stats_path = ds.root / "meta" / "stats.json"
+    stats = json.loads(stats_path.read_text())
+    for key in ("episode_index", "index"):
+        values = np.array([x.item() for x in ds.hf_dataset[key]], dtype=np.float64)
+        stats[key] = {
+            "min": [values.min().item()],
+            "max": [values.max().item()],
+            "mean": [values.mean().item()],
+            "std": [values.std().item()],
+            "count": [len(values)],
+        }
+    stats_path.write_text(json.dumps(stats, indent=4))
+
+    for path in sorted((ds.root / "meta" / "episodes").rglob("*.parquet")):
+        df = pd.read_parquet(path)
+        per_episode_cells = {}
+        for _, row in df.iterrows():
+            frame_indices = np.arange(row["dataset_from_index"], row["dataset_to_index"], dtype=np.float64)
+            for key, values in (
+                ("episode_index", np.full(len(frame_indices), row["episode_index"], dtype=np.float64)),
+                ("index", frame_indices),
+            ):
+                per_episode_cells.setdefault(f"stats/{key}/min", []).append(np.array([values.min()]))
+                per_episode_cells.setdefault(f"stats/{key}/max", []).append(np.array([values.max()]))
+                per_episode_cells.setdefault(f"stats/{key}/mean", []).append(np.array([values.mean()]))
+                per_episode_cells.setdefault(f"stats/{key}/std", []).append(np.array([values.std()]))
+                per_episode_cells.setdefault(f"stats/{key}/count", []).append(np.array([len(values)]))
+        for col, cells in per_episode_cells.items():
+            df[col] = pd.Series(cells, index=df.index)
+        df.to_parquet(path)
+
+
+def test_aggregate_stats_reflect_reindexed_indices(tmp_path, lerobot_dataset_factory):
+    """Regression test for #3508.
+
+    Aggregation shifts every source's ``episode_index``/``index`` columns by the
+    number of episodes/frames already merged, but the aggregated stats (and the
+    per-episode stats copied into ``meta/episodes``) used to be computed from the
+    sources' original, unshifted stats.
+    """
+    ds_0 = lerobot_dataset_factory(
+        root=tmp_path / "test_0",
+        repo_id=f"{DUMMY_REPO_ID}_0",
+        total_episodes=5,
+        total_frames=50,
+    )
+    ds_1 = lerobot_dataset_factory(
+        root=tmp_path / "test_1",
+        repo_id=f"{DUMMY_REPO_ID}_1",
+        total_episodes=5,
+        total_frames=50,
+    )
+    for ds in (ds_0, ds_1):
+        _write_data_consistent_index_stats(ds)
+
+    aggregate_datasets(
+        repo_ids=[ds_0.repo_id, ds_1.repo_id],
+        roots=[ds_0.root, ds_1.root],
+        aggr_repo_id=f"{DUMMY_REPO_ID}_aggr",
+        aggr_root=tmp_path / "test_aggr",
+    )
+
+    total_episodes = ds_0.num_episodes + ds_1.num_episodes
+    total_frames = ds_0.num_frames + ds_1.num_frames
+
+    stats = json.loads((tmp_path / "test_aggr" / "meta" / "stats.json").read_text())
+    assert np.array(stats["episode_index"]["min"]).item() == 0
+    assert np.array(stats["episode_index"]["max"]).item() == total_episodes - 1
+    assert np.array(stats["index"]["min"]).item() == 0
+    assert np.array(stats["index"]["max"]).item() == total_frames - 1
+    # Every frame index 0..total_frames-1 appears exactly once in the merged data.
+    assert np.array(stats["index"]["mean"]).item() == pytest.approx((total_frames - 1) / 2)
+
+    with (
+        patch("lerobot.datasets.dataset_metadata.get_safe_version") as mock_get_safe_version,
+        patch("lerobot.datasets.dataset_metadata.snapshot_download") as mock_snapshot_download,
+    ):
+        mock_get_safe_version.return_value = "v3.0"
+        mock_snapshot_download.return_value = str(tmp_path / "test_aggr")
+        aggr_ds = LeRobotDataset(f"{DUMMY_REPO_ID}_aggr", root=tmp_path / "test_aggr")
+
+    episode_indices = np.array([x.item() for x in aggr_ds.hf_dataset["episode_index"]])
+    assert np.array(stats["episode_index"]["mean"]).item() == pytest.approx(episode_indices.mean())
+
+    # The per-episode stats copied into meta/episodes must be re-indexed too
+    # (load_episodes drops "stats/" columns, so read the parquet files directly).
+    episodes_df = pd.concat(
+        [
+            pd.read_parquet(path)
+            for path in sorted((tmp_path / "test_aggr" / "meta" / "episodes").rglob("*.parquet"))
+        ],
+        ignore_index=True,
+    )
+    last_ep = episodes_df.loc[episodes_df["episode_index"] == total_episodes - 1].iloc[0]
+    assert np.asarray(last_ep["stats/episode_index/min"]).item() == total_episodes - 1
+    assert np.asarray(last_ep["stats/episode_index/max"]).item() == total_episodes - 1
+    assert np.asarray(last_ep["stats/index/max"]).item() == total_frames - 1

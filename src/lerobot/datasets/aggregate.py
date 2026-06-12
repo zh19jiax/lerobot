@@ -152,6 +152,35 @@ def update_data_df(df, src_meta, dst_meta):
     return df
 
 
+# Statistics that do not translate with the data when a feature is shifted by a constant
+# offset; every other statistic (min/max/mean/quantiles) shifts by that same offset.
+SHIFT_INVARIANT_STATS = ("std", "count")
+
+
+def shift_index_stats(stats: dict, episode_index_offset: int, frame_index_offset: int) -> dict:
+    """Returns a copy of ``stats`` with the ``episode_index`` and ``index`` statistics
+    shifted by the given offsets.
+
+    Aggregation re-indexes every source dataset's ``episode_index`` and ``index`` data
+    columns (see ``update_data_df``), so the positional statistics of these features must
+    be shifted by the same offsets before being aggregated into the final stats.
+
+    Args:
+        stats: A source dataset's statistics, as a nested feature -> stat -> array dict.
+        episode_index_offset: Number of episodes already aggregated before this source.
+        frame_index_offset: Number of frames already aggregated before this source.
+
+    Returns:
+        dict: A deep copy of ``stats`` with shifted ``episode_index``/``index`` statistics.
+    """
+    stats = copy.deepcopy(stats)
+    for key, offset in (("episode_index", episode_index_offset), ("index", frame_index_offset)):
+        for stat_key, value in stats.get(key, {}).items():
+            if stat_key not in SHIFT_INVARIANT_STATS:
+                stats[key][stat_key] = value + offset
+    return stats
+
+
 def update_meta_data(
     df,
     dst_meta,
@@ -274,6 +303,16 @@ def update_meta_data(
     df["dataset_from_index"] = df["dataset_from_index"] + dst_meta.info.total_frames
     df["dataset_to_index"] = df["dataset_to_index"] + dst_meta.info.total_frames
     df["episode_index"] = df["episode_index"] + dst_meta.info.total_episodes
+
+    # The per-episode statistics of the re-indexed columns must be shifted the same way.
+    for key, offset in (
+        ("episode_index", dst_meta.info.total_episodes),
+        ("index", dst_meta.info.total_frames),
+    ):
+        prefix = f"stats/{key}/"
+        for col in df.columns:
+            if col.startswith(prefix) and col.removeprefix(prefix) not in SHIFT_INVARIANT_STATS:
+                df[col] = df[col] + offset
 
     return df
 
@@ -695,5 +734,14 @@ def finalize_aggregation(aggr_meta, all_metadata):
     write_info(aggr_meta.info, aggr_meta.root)
 
     logging.info("write stats")
-    aggr_meta.stats = aggregate_stats([m.stats for m in all_metadata])
+    # Shift each source's episode_index/index statistics by the number of episodes/frames
+    # aggregated before it, mirroring the re-indexing applied to the data itself.
+    shifted_stats = []
+    episode_index_offset = 0
+    frame_index_offset = 0
+    for src_meta in all_metadata:
+        shifted_stats.append(shift_index_stats(src_meta.stats, episode_index_offset, frame_index_offset))
+        episode_index_offset += src_meta.total_episodes
+        frame_index_offset += src_meta.total_frames
+    aggr_meta.stats = aggregate_stats(shifted_stats)
     write_stats(aggr_meta.stats, aggr_meta.root)
