@@ -352,8 +352,12 @@ def decode_video_frames_torchcodec(
     # get metadata for frame information
     metadata = decoder.metadata
     average_fps = metadata.average_fps
-    # convert timestamps to frame indices
-    frame_indices = [round(ts * average_fps) for ts in timestamps]
+    # convert timestamps to frame indices, clamped to the valid frame range: timestamps recorded
+    # from a real capture clock can jitter slightly past the last frame's timestamp, in which case
+    # round() yields an out-of-bounds index. The tolerance check below still rejects any query
+    # that is too far from every decodable frame.
+    max_frame_index = metadata.num_frames - 1
+    frame_indices = [min(max(round(ts * average_fps), 0), max_frame_index) for ts in timestamps]
     # retrieve frames based on indices
     frames_batch = decoder.get_frames_at(indices=frame_indices)
 
